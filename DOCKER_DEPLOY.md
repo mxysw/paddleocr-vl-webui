@@ -39,7 +39,7 @@ docker compose --env-file env.txt -f docker-compose.yml up -d --build
 ### 2. 查看服务状态
 
 ```bash
-docker compose ps
+docker compose -f docker-compose.yml ps
 ```
 
 预期输出：
@@ -59,25 +59,25 @@ pandocr-web            Up (healthy)    0.0.0.0:8000->8000/tcp
 
 ```bash
 # 查看所有服务日志
-docker compose logs -f
+docker compose -f docker-compose.yml logs -f
 
 # 查看特定服务日志
-docker compose logs -f pandocr-web
-docker compose logs -f paddleocr-vl-api
-docker compose logs -f paddleocr-vlm-server
+docker compose -f docker-compose.yml logs -f pandocr-web
+docker compose -f docker-compose.yml logs -f paddleocr-vl-api
+docker compose -f docker-compose.yml logs -f paddleocr-vlm-server
 ```
 
 ### 5. 停止服务
 
 ```bash
 # 停止但保留容器和数据
-docker compose stop
+docker compose -f docker-compose.yml stop
 
 # 停止并删除容器（保留镜像和数据卷）
-docker compose down
+docker compose -f docker-compose.yml down
 
 # 完全清理（包括数据卷）
-docker compose down -v
+docker compose -f docker-compose.yml down -v
 ```
 
 ## 🔧 配置说明
@@ -102,6 +102,33 @@ VLM_IMAGE_TAG_SUFFIX=latest-offline      # VLM 镜像标签
     alpine tar czf /backup/ocr_images_backup.tar.gz -C /data .
   ```
 
+- **解析任务**：`ocr_data` 卷保存 SQLite、原始 PDF/图片、已解析页面和提取图片。重启或重建 WebUI 时保留该数据卷。执行 `docker compose -f docker-compose.yml down -v` 会删除任务数据。
+- **运行时镜像方式**：重新构建 `paddleocr-vl-runtime` 镜像以安装新版依赖，并确保 `/workspace` 中的新代码完整挂载。将 `OCR_DATA_DIR` 设置为容器可写且持久化的目录（例如挂载到 `/data/ocr`）。
+
+### 独立 WebUI 的离线部署
+
+已有可访问的 PaddleOCR API 时，可以提前在联网且架构一致的环境构建 WebUI 运行时，将镜像和项目源码传到目标服务器。
+
+```bash
+docker build -t pandocr-runtime:latest paddleocr-vl-runtime
+docker save -o pandocr-runtime.tar pandocr-runtime:latest
+```
+
+在目标服务器加载镜像，进入项目源码目录，并根据实际部署设置 OCR API 的地址和 Docker 网络。
+
+```bash
+docker load -i pandocr-runtime.tar
+OCR_NETWORK=your-ocr-network
+PADDLE_URL=http://paddleocr-vl-api:8080/layout-parsing
+docker run -d --pull never --name pandocr-web --restart unless-stopped \
+  --network "$OCR_NETWORK" -p 8000:8000 \
+  -e PADDLE_SERVICE_URL="$PADDLE_URL" -e OCR_DATA_DIR=/data/ocr \
+  -v "$PWD:/workspace" -v pandocr_ocr_data:/data/ocr \
+  pandocr-runtime:latest
+```
+
+运行时镜像包含 Python 依赖和 Markdown 预览资源。任务队列及解析结果存储在持久化卷中。
+
 ### 端口配置
 
 如果需要修改端口，编辑 `docker-compose.yml`：
@@ -118,18 +145,17 @@ services:
 ### 仅重新构建前端服务
 
 ```bash
-docker compose build pandocr-web
-docker compose up -d pandocr-web
+docker compose --env-file env.txt -f docker-compose.yml up -d --no-deps --build pandocr-web
 ```
 
 ### 更新镜像
 
 ```bash
 # 拉取最新的 PaddleOCR-VL 镜像
-docker compose pull
+docker compose -f docker-compose.yml pull paddleocr-vl-api paddleocr-vlm-server
 
 # 重新启动
-docker compose up -d
+docker compose -f docker-compose.yml up -d
 ```
 
 ### 资源限制
@@ -155,7 +181,7 @@ services:
 
 检查网络连接：
 ```bash
-docker compose exec pandocr-web curl http://paddleocr-vl-api:8080/health
+docker compose -f docker-compose.yml exec pandocr-web curl http://paddleocr-vl-api:8080/health
 ```
 
 ### 2. GPU 不可用
@@ -170,7 +196,7 @@ docker run --rm --gpus all nvidia/cuda:12.6.0-base-ubuntu22.04 nvidia-smi
 
 查看详细日志：
 ```bash
-docker compose logs --tail=100 [服务名]
+docker compose -f docker-compose.yml logs --tail=100 [服务名]
 ```
 
 ### 4. 健康检查失败
@@ -248,7 +274,7 @@ services:
 
 然后运行：
 ```bash
-docker compose up -d pandocr-web
+docker compose -f docker-compose.yml up -d pandocr-web
 ```
 
 ## 🎉 完成！

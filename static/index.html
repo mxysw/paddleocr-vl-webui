@@ -4,16 +4,9 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>PandOCR - 智能文档解析</title>
-    <link rel="stylesheet" href="/static/style.css">
-    <!-- PDF.js -->
-    <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+    <link rel="stylesheet" href="static/style.css">
     <!-- Marked for Markdown preview -->
-    <script src="https://cdnjs.cloudflare.com/ajax/libs/marked/9.1.2/marked.min.js"></script>
-    <!-- Highlight.js for code blocks -->
-    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/github.min.css">
-    <script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
-    <!-- JSZip for creating zip files -->
-    <script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
+    <script src="vendor/marked.min.js"></script>
 </head>
 <body>
     <div class="app-container">
@@ -46,6 +39,13 @@
                                 <input type="file" id="file-input" multiple accept=".pdf,.png,.jpg,.jpeg,.webp" hidden>
                             </div>
                         </div>
+                        <div class="selected-files hidden" id="selected-files">
+                            <div class="selected-files-header">
+                                <span id="selected-files-text"></span>
+                                <button id="clear-selection-btn" class="btn text-btn-small">移除全部</button>
+                            </div>
+                            <div id="selected-file-list" class="selected-file-list"></div>
+                        </div>
                     </section>
 
                     <!-- OCR Options -->
@@ -65,20 +65,46 @@
                                 <span>启用方向识别</span>
                             </label>
                         </div>
+                        <div class="concurrency-control">
+                            <label for="concurrency-input">全局解析并发数</label>
+                            <div class="concurrency-input-row">
+                                <input id="concurrency-input" type="number" min="1" step="1" inputmode="numeric" disabled>
+                                <button id="concurrency-apply" class="btn secondary-btn" disabled>应用</button>
+                            </div>
+                            <p id="concurrency-status" class="task-note" role="status">正在读取并发配置...</p>
+                            <p id="concurrency-error" class="task-note warning hidden" role="status"></p>
+                        </div>
                         <button id="start-btn" class="btn primary-btn full-width">开始解析</button>
+                        <p id="upload-status" class="task-note" role="status"></p>
                     </section>
 
                     <!-- Processing Queue (Left Column, Vertical) -->
                     <section id="processing-queue" class="queue-section-vertical hidden">
                         <div class="queue-header-vertical">
                             <h3>📋 处理队列</h3>
-                            <div class="queue-header-actions">
-                                <span id="progress-text" class="progress-badge">0/0</span>
-                                <button id="clear-all-btn" class="btn text-btn-small">清空</button>
+                            <label class="task-field" for="job-select">历史任务</label>
+                            <select id="job-select" class="task-select" aria-label="历史任务"></select>
+                            <div id="progress-text" class="progress-badge">0/0</div>
+                            <div id="job-progress" class="job-progress" role="progressbar" aria-label="任务处理进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><div id="job-progress-bar"></div></div>
+                            <p id="job-status" class="task-note" role="status"></p>
+                            <p id="job-timing" class="task-note"></p>
+                            <div class="queue-header-actions task-actions">
+                                <select id="queue-filter" class="task-select" aria-label="筛选页面">
+                                    <option value="unfinished">待处理及处理中</option>
+                                    <option value="all">全部页面</option>
+                                    <option value="failed">失败页面</option>
+                                </select>
+                                <button id="retry-all-btn" class="btn text-btn-small hidden">重试失败页</button>
+                                <button id="resume-btn" class="btn text-btn-small hidden">恢复解析</button>
                             </div>
                         </div>
                         <div id="queue-list" class="queue-list-vertical">
                             <!-- Queue items will appear here -->
+                        </div>
+                        <div class="pagination">
+                            <button id="queue-prev" class="btn text-btn-small">上一组</button>
+                            <span id="queue-page-label"></span>
+                            <button id="queue-next" class="btn text-btn-small">下一组</button>
                         </div>
                     </section>
                 </div>
@@ -88,7 +114,7 @@
                     <section class="results-section">
                         <div class="section-header">
                             <h3>转换结果</h3>
-                            <button id="download-all-btn" class="btn primary-btn">
+                            <button id="download-all-btn" class="btn primary-btn" disabled>
                                 <svg viewBox="0 0 24 24" width="16" height="16" stroke="currentColor" stroke-width="2" fill="none">
                                     <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
                                     <polyline points="7 10 12 15 17 10"></polyline>
@@ -96,6 +122,14 @@
                                 </svg>
                                 下载
                             </button>
+                        </div>
+                        <div class="pagination result-pagination hidden" id="result-pagination">
+                            <button id="result-prev" class="btn text-btn-small">上一组</button>
+                            <span id="result-page-label"></span>
+                            <div class="result-pagination-actions">
+                                <button id="result-next" class="btn text-btn-small">下一组</button>
+                                <button id="result-latest" class="btn text-btn-small">最新组</button>
+                            </div>
                         </div>
                         <div id="results-container" class="results-container">
                             <div class="empty-state">
@@ -120,17 +154,44 @@
     </div>
 
     <!-- Templates -->
+    <template id="selected-file-template">
+        <div class="selected-file-card">
+            <div class="selected-file-heading">
+                <span class="selected-file-name"></span>
+                <button class="btn text-btn-small remove-source-btn">移除</button>
+            </div>
+            <p class="selected-file-status" role="status"></p>
+            <button class="btn text-btn-small retry-upload-btn hidden">重试上传</button>
+            <div class="pdf-page-range hidden">
+                <div class="page-range-heading">
+                    <span>解析页码范围</span>
+                    <button class="btn text-btn-small range-all-btn">全部页</button>
+                </div>
+                <div class="page-range-numbers">
+                    <label>起始页 <input class="range-start" type="number" step="1" min="1" inputmode="numeric"></label>
+                    <span class="range-separator">至</span>
+                    <label>结束页 <input class="range-end" type="number" step="1" min="1" inputmode="numeric"></label>
+                </div>
+                <div class="dual-range">
+                    <input class="range-handle-a" type="range" min="1" max="1" step="1" aria-label="起始页">
+                    <input class="range-handle-b" type="range" min="1" max="1" step="1" aria-label="结束页">
+                </div>
+                <div class="page-range-axis"><span>1</span><span class="range-total"></span></div>
+                <p class="page-range-caption" aria-live="polite"></p>
+            </div>
+        </div>
+    </template>
+
     <template id="queue-item-template">
         <div class="queue-item">
             <div class="file-icon">
-                <img src="" alt="缩略图" class="thumbnail">
+                <span class="queue-document-icon">PDF</span>
             </div>
             <div class="file-info">
                 <div class="file-name">document.pdf</div>
-                <div class="progress-bar-container">
-                    <div class="progress-bar"></div>
-                </div>
                 <div class="file-status">等待</div>
+                <div class="page-error hidden"></div>
+                <button class="btn text-btn-small retry-page-btn hidden">重试本页</button>
             </div>
         </div>
     </template>
@@ -148,7 +209,7 @@
             <div class="card-body">
                 <div class="preview-split">
                     <div class="image-preview">
-                        <img src="" alt="原始图片">
+                        <img alt="原始图片" loading="lazy" decoding="async">
                     </div>
                     <div class="markdown-preview">
                         <!-- Rendered Markdown -->
@@ -158,7 +219,7 @@
         </div>
     </template>
 
-    <script src="/static/app.js"></script>
+    <script src="static/app.js"></script>
 </body>
 </html>
 

@@ -1,0 +1,7 @@
+fastapi
+uvicorn
+httpx
+jinja2
+python-multipart
+PyMuPDF>=1.24.4,<2
+

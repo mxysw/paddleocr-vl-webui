@@ -63,8 +63,8 @@ build.bat        # Windows
 
 **方式 B - 手动构建:**
 ```bash
-docker compose --env-file env.txt pull
-docker compose --env-file env.txt build pandocr-web
+docker compose -f docker-compose.yml --env-file env.txt pull paddleocr-vl-api paddleocr-vlm-server
+docker compose -f docker-compose.yml --env-file env.txt build pandocr-web
 ```
 
 ⏱️ **预计时间**: 首次构建约 10-20 分钟（取决于网络速度）
@@ -79,7 +79,7 @@ deploy.bat       # Windows
 
 **方式 B - 手动启动:**
 ```bash
-docker compose --env-file env.txt up -d
+docker compose -f docker-compose.yml --env-file env.txt up -d
 ```
 
 ⏱️ **预计时间**: 
@@ -91,7 +91,7 @@ docker compose --env-file env.txt up -d
 
 ```bash
 # 查看所有服务状态
-docker compose ps
+docker compose -f docker-compose.yml ps
 
 # 应该看到 3 个服务都是 "Up (healthy)"
 ```
@@ -197,10 +197,10 @@ lsof -ti:8000 | xargs kill -9
 **解决**: 
 ```bash
 # 检查卷权限
-docker compose exec pandocr-web ls -la /app/static/ocr_images/
+docker compose -f docker-compose.yml exec pandocr-web ls -la /app/static/ocr_images/
 
 # 重启服务
-docker compose restart pandocr-web
+docker compose -f docker-compose.yml restart pandocr-web
 ```
 
 ---
@@ -208,7 +208,7 @@ docker compose restart pandocr-web
 ## 📞 获取帮助
 
 1. 📖 查看完整文档: [DOCKER_DEPLOY.md](DOCKER_DEPLOY.md)
-2. 🔍 查看日志: `docker compose logs -f`
+2. 🔍 查看日志: `docker compose -f docker-compose.yml logs -f`
 3. 💬 提交 Issue: GitHub Issues
 
 ---

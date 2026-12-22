@@ -1,493 +1,892 @@
-// Configuration
-const API_BASE = '/api';
-let availableModel = 'PaddleOCR-VL-Pipeline'; // Default model name for UI
-const PROMPT_TEXT = ""; // Not used in pipeline mode
+const API_BASE = 'api';
+const HISTORY_KEY = 'pandocr.jobs.v1';
+const DRAFT_KEY = 'pandocr.draft.v1';
+const QUEUE_LIMIT = 20;
+const RESULT_LIMIT = 5;
+const REQUEST_TIMEOUT = 15000;
 
-// State
-let processQueue = [];
-let isProcessing = false;
-let processedResults = [];
+const element = (id) => document.getElementById(id);
+const queueSection = element('processing-queue');
+const queueList = element('queue-list');
+const resultsContainer = element('results-container');
+const emptyResults = resultsContainer.innerHTML;
+const jobSelect = element('job-select');
+const startBtn = element('start-btn');
+const fileInput = element('file-input');
+const queueFilter = element('queue-filter');
+const uploadStatus = element('upload-status');
+const concurrencyInput = element('concurrency-input');
+const concurrencyApply = element('concurrency-apply');
 
-// DOM Elements
-const dropZone = document.getElementById('drop-zone');
-const fileInput = document.getElementById('file-input');
-const browseBtn = document.getElementById('browse-btn');
-const queueSection = document.getElementById('processing-queue');
-const queueList = document.getElementById('queue-list');
-const resultsSection = document.getElementById('results-section');
-const resultsContainer = document.getElementById('results-container');
-const statusDot = document.getElementById('model-status-dot');
-const statusText = document.getElementById('model-status-text');
-const progressText = document.getElementById('progress-text');
-const clearBtn = document.getElementById('clear-all-btn');
-const downloadAllBtn = document.getElementById('download-all-btn');
-const startBtn = document.getElementById('start-btn');
-const chartRecognitionSwitch = document.getElementById('chart-recognition-switch');
-const docUnwarpingSwitch = document.getElementById('doc-unwarping-switch');
-const docOrientationSwitch = document.getElementById('doc-orientation-switch');
+let selectedFiles = [];
+let history = loadHistory();
+let selectedId = history[0]?.id || null;
+let draft = loadDraft();
+let uploadId = draft?.id || null;
+let needsDraftRestore = Boolean(uploadId);
+let uploading = false;
+let queueOffset = 0;
+let resultOffset = 0;
+let resultGroupKey = '';
+let resultGroupComplete = false;
+const resultCards = new Map();
+let concurrencyState = null;
+let concurrencyDirty = false;
+let concurrencySaving = false;
+let revision = 0;
+let currentJob = null;
 
-// Templates
-const queueItemTemplate = document.getElementById('queue-item-template');
-const resultCardTemplate = document.getElementById('result-card-template');
-
-// Initialize
-document.addEventListener('DOMContentLoaded', async () => {
-    // Set PDF.js worker
-    pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
-    
-    await checkBackendConnection();
-    setupEventListeners();
-});
-
-async function checkBackendConnection() {
+function loadHistory() {
     try {
-        const response = await fetch(`${API_BASE}/models`);
-        if (response.ok) {
-            const data = await response.json();
-            if (data.data && data.data.length > 0) {
-                availableModel = data.data[0].id;
-                console.log('Connected. Using model:', availableModel);
-            }
-            statusDot.className = 'dot connected';
-            statusText.textContent = '已连接到 ' + availableModel;
-        } else {
-            throw new Error('API Error');
+        const data = JSON.parse(localStorage.getItem(HISTORY_KEY) || '[]');
+        return Array.isArray(data) ? data.filter(entry => /^[a-f0-9]{32}$/.test(entry.id)) : [];
+    } catch {
+        return [];
+    }
+}
+
+function loadDraft() {
+    try {
+        const data = JSON.parse(localStorage.getItem(DRAFT_KEY) || 'null');
+        return data && /^[a-f0-9]{32}$/.test(data.id) ? data : null;
+    } catch {
+        return null;
+    }
+}
+
+function saveDraft() {
+    draft = uploadId ? {
+        id: uploadId,
+        ranges: selectedFiles.filter(source => source.status === 'ready' && source.is_pdf)
+            .map(source => ({ id: source.id, start: source.start, end: source.end })),
+    } : null;
+    try {
+        if (draft) localStorage.setItem(DRAFT_KEY, JSON.stringify(draft));
+        else localStorage.removeItem(DRAFT_KEY);
+    } catch {
+        // Uploaded files and submitted tasks remain stored by the server.
+    }
+}
+
+function rememberJob(id, name) {
+    history = [{ id, name }, ...history.filter(entry => entry.id !== id)];
+    try {
+        localStorage.setItem(HISTORY_KEY, JSON.stringify(history));
+    } catch {
+        // A running job remains available until the browser closes.
+        uploadStatus.textContent = '浏览器无法保存历史任务，请保留任务编号：' + id;
+    }
+    renderHistory();
+}
+
+function renderHistory() {
+    jobSelect.replaceChildren();
+    for (const entry of history) {
+        const option = document.createElement('option');
+        option.value = entry.id;
+        option.textContent = entry.name;
+        option.title = entry.id;
+        jobSelect.append(option);
+    }
+    if (selectedId) jobSelect.value = selectedId;
+    queueSection.classList.toggle('hidden', history.length === 0);
+}
+
+function newId() {
+    return Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('');
+}
+
+function apiPath(id, suffix = '') {
+    return API_BASE + '/jobs/' + id + suffix;
+}
+
+async function requestJson(url, options = {}) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT);
+    try {
+        const response = await fetch(url, { ...options, cache: 'no-store', signal: controller.signal });
+        const data = await response.json();
+        if (!response.ok) {
+            const error = new Error(typeof data.detail === 'string' ? data.detail : 'HTTP ' + response.status);
+            error.status = response.status;
+            throw error;
         }
-    } catch (err) {
-        console.error('Connection failed:', err);
-        statusDot.className = 'dot error';
-        statusText.textContent = '连接失败 (请检查 VLLM 是否运行)';
-        // Retry after 5s
-        setTimeout(checkBackendConnection, 5000);
+        return data;
+    } catch (error) {
+        if (error.name === 'AbortError') throw new Error('状态请求超时，稍后自动重连');
+        throw error;
+    } finally {
+        clearTimeout(timer);
     }
 }
 
-function setupEventListeners() {
-    // Drag & Drop
-    dropZone.addEventListener('dragover', (e) => {
-        e.preventDefault();
-        dropZone.classList.add('drag-over');
-    });
-
-    dropZone.addEventListener('dragleave', () => {
-        dropZone.classList.remove('drag-over');
-    });
-
-    dropZone.addEventListener('drop', (e) => {
-        e.preventDefault();
-        dropZone.classList.remove('drag-over');
-        handleFiles(e.dataTransfer.files);
-    });
-
-    // File Input
-    browseBtn.addEventListener('click', () => fileInput.click());
-    fileInput.addEventListener('change', (e) => handleFiles(e.target.files));
-
-    // Actions
-    clearBtn.addEventListener('click', clearQueue);
-    downloadAllBtn.addEventListener('click', downloadAllMarkdown);
-    startBtn.addEventListener('click', startProcessing);
+function connectionStatus(connected, message) {
+    element('model-status-dot').className = 'dot ' + (connected ? 'connected' : 'error');
+    element('model-status-text').textContent = message;
 }
 
-async function handleFiles(files) {
-    if (!files || files.length === 0) return;
+function setNote(target, message, warning = false) {
+    target.textContent = message;
+    target.classList.toggle('warning', warning);
+}
 
-    queueSection.classList.remove('hidden');
-    
-    for (const file of files) {
-        if (file.type === 'application/pdf') {
-            await processPDF(file);
-        } else if (file.type.startsWith('image/')) {
-            await processImage(file);
+function countSelectedPages() {
+    const ready = selectedFiles.filter(source => source.status === 'ready');
+    const pages = ready.reduce((total, source) => total + (source.is_pdf ? source.end - source.start + 1 : 1), 0);
+    element('selected-files-text').textContent = selectedFiles.length + ' 个文件 · 已选 ' + pages + ' 页';
+}
+
+function clampPage(value, count) {
+    return Math.min(count, Math.max(1, Math.round(value)));
+}
+
+function bindPageRange(card, source) {
+    const startInput = card.querySelector('.range-start');
+    const endInput = card.querySelector('.range-end');
+    const handleA = card.querySelector('.range-handle-a');
+    const handleB = card.querySelector('.range-handle-b');
+    const track = card.querySelector('.dual-range');
+    const caption = card.querySelector('.page-range-caption');
+    const count = source.page_count;
+    let a = source.start;
+    let b = source.end;
+    let startHandle = 'a';
+
+    for (const control of [startInput, endInput, handleA, handleB]) {
+        control.max = count;
+        control.disabled = uploading || count === 1;
+    }
+    card.querySelector('.range-total').textContent = count;
+
+    function sync(persist = false) {
+        source.start = Math.min(a, b);
+        source.end = Math.max(a, b);
+        startInput.value = source.start;
+        endInput.value = source.end;
+        handleA.value = a;
+        handleB.value = b;
+        if (a < b) startHandle = 'a';
+        else if (b < a) startHandle = 'b';
+        const aIsStart = startHandle === 'a';
+        handleA.setAttribute('aria-label', aIsStart ? '起始页' : '结束页');
+        handleB.setAttribute('aria-label', aIsStart ? '结束页' : '起始页');
+        const span = Math.max(1, count - 1);
+        track.style.setProperty('--range-start', (source.start - 1) / span * 100 + '%');
+        track.style.setProperty('--range-end', (count === 1 ? 100 : (source.end - 1) / span * 100) + '%');
+        const chosen = source.end - source.start + 1;
+        caption.textContent = '已选择 ' + chosen + ' 页 / 共 ' + count + ' 页';
+        if (persist) {
+            countSelectedPages();
+            saveDraft();
         }
     }
 
-    updateQueueProgress();
-    // REMOVED: processNextInQueue(); - Now waits for user to click start
-}
-
-function startProcessing() {
-    if (processQueue.length === 0) {
-        alert('请先添加文件');
-        return;
+    function move(handle, value) {
+        if (handle === 'a') a = clampPage(value, count);
+        else b = clampPage(value, count);
+        handleA.style.zIndex = handle === 'a' ? 2 : 1;
+        handleB.style.zIndex = handle === 'b' ? 2 : 1;
+        sync(true);
     }
-    if (!isProcessing) {
-        processNextInQueue();
-    }
-}
 
-async function processImage(file) {
-    const reader = new FileReader();
-    return new Promise((resolve) => {
-        reader.onload = (e) => {
-            addToQueue({
-                id: Math.random().toString(36).substr(2, 9),
-                file: file,
-                type: 'image',
-                dataUrl: e.target.result,
-                name: file.name,
-                status: 'pending'
-            });
-            resolve();
-        };
-        reader.readAsDataURL(file);
+    handleA.addEventListener('input', () => move('a', Number(handleA.value)));
+    handleB.addEventListener('input', () => move('b', Number(handleB.value)));
+    track.addEventListener('pointerdown', event => {
+        if (event.target !== track || uploading || count === 1 || event.button !== 0) return;
+        const bounds = track.getBoundingClientRect();
+        const value = clampPage(1 + (event.clientX - bounds.left - 8) / Math.max(1, bounds.width - 16) * (count - 1), count);
+        move(Math.abs(a - value) <= Math.abs(b - value) ? 'a' : 'b', value);
     });
-}
 
-async function processPDF(file) {
-    const arrayBuffer = await file.arrayBuffer();
-    const pdf = await pdfjsLib.getDocument(arrayBuffer).promise;
-    
-    for (let i = 1; i <= pdf.numPages; i++) {
-        const page = await pdf.getPage(i);
-        const viewport = page.getViewport({ scale: 2.0 }); // Scale up for better OCR
-        const canvas = document.createElement('canvas');
-        const context = canvas.getContext('2d');
-        canvas.height = viewport.height;
-        canvas.width = viewport.width;
+    function commitNumber(input, isStart) {
+        const value = Number(input.value);
+        if (input.value === '' || !Number.isFinite(value)) {
+            sync();
+            return;
+        }
+        const aIsStart = startHandle === 'a';
+        move(isStart === aIsStart ? 'a' : 'b', value);
+    }
 
-        await page.render({ canvasContext: context, viewport: viewport }).promise;
-        
-        addToQueue({
-            id: Math.random().toString(36).substr(2, 9),
-            file: file,
-            type: 'pdf_page',
-            dataUrl: canvas.toDataURL('image/jpeg', 0.9),
-            name: `${file.name} (第 ${i} 页)`,
-            pageNum: i,
-            status: 'pending'
+    startInput.addEventListener('change', () => commitNumber(startInput, true));
+    endInput.addEventListener('change', () => commitNumber(endInput, false));
+    for (const input of [startInput, endInput]) {
+        input.addEventListener('keydown', event => {
+            if (event.key === 'Enter') input.blur();
         });
     }
+    const all = card.querySelector('.range-all-btn');
+    all.disabled = uploading || count === 1;
+    all.addEventListener('click', () => {
+        a = 1;
+        b = count;
+        startHandle = 'a';
+        sync(true);
+    });
+    sync();
 }
 
-function addToQueue(item) {
-    processQueue.push(item);
-    renderQueueItem(item);
-}
+function updateSelection() {
+    element('selected-files').classList.toggle('hidden', selectedFiles.length === 0);
+    countSelectedPages();
+    startBtn.disabled = uploading || needsDraftRestore || !selectedFiles.length || selectedFiles.some(source => source.status !== 'ready');
+    element('browse-btn').disabled = uploading || needsDraftRestore;
+    element('clear-selection-btn').disabled = uploading;
 
-function renderQueueItem(item) {
-    const clone = queueItemTemplate.content.cloneNode(true);
-    const el = clone.querySelector('.queue-item');
-    el.id = `queue-${item.id}`;
-    
-    // Truncate long names for vertical cards (more space available)
-    let displayName = item.name;
-    if (displayName.length > 25) {
-        displayName = displayName.substring(0, 22) + '...';
+    const fragment = document.createDocumentFragment();
+    for (const source of selectedFiles) {
+        const clone = element('selected-file-template').content.cloneNode(true);
+        const title = clone.querySelector('.selected-file-name');
+        title.textContent = source.name;
+        title.title = source.name;
+        const remove = clone.querySelector('.remove-source-btn');
+        remove.disabled = uploading;
+        remove.addEventListener('click', () => removeSelected(source.id));
+        const status = clone.querySelector('.selected-file-status');
+        if (source.status === 'ready') {
+            status.textContent = source.is_pdf ? 'PDF · 共 ' + source.page_count + ' 页' : '图片 · 1 页';
+            if (source.is_pdf) {
+                clone.querySelector('.pdf-page-range').classList.remove('hidden');
+                bindPageRange(clone, source);
+            }
+        } else if (source.status === 'error') {
+            setNote(status, source.error, true);
+            const retry = clone.querySelector('.retry-upload-btn');
+            retry.classList.remove('hidden');
+            retry.disabled = uploading;
+            retry.addEventListener('click', () => uploadSelected([source]));
+        } else {
+            status.textContent = source.status === 'uploading' ? '正在上传文件并读取页数…' : '等待上传';
+        }
+        fragment.append(clone);
     }
-    
-    el.querySelector('.file-name').textContent = displayName;
-    el.querySelector('.file-name').title = item.name; // Full name on hover
-    el.querySelector('.thumbnail').src = item.dataUrl;
-    el.querySelector('.file-status').textContent = '待处理';
-    queueList.appendChild(el);
-    
-    // Auto-scroll to the newest item (vertical scroll now)
-    setTimeout(() => {
-        queueList.scrollTop = queueList.scrollHeight;
-    }, 100);
+    element('selected-file-list').replaceChildren(fragment);
 }
 
-function updateQueueProgress() {
-    const total = processQueue.length + processedResults.length; // Simplified logic
-    const pending = processQueue.filter(i => i.status === 'pending').length;
-    const processing = processQueue.filter(i => i.status === 'processing').length;
-    const done = processQueue.filter(i => i.status === 'completed').length; // We actually remove from queue array but let's keep it simple visually
-    
-    progressText.textContent = `已完成 ${processedResults.length} / 剩余 ${processQueue.length}`;
-}
-
-async function processNextInQueue() {
-    if (isProcessing || processQueue.length === 0) return;
-
-    const itemIndex = processQueue.findIndex(i => i.status === 'pending');
-    if (itemIndex === -1) {
-        // All done - remove processing state from queue section
-        queueSection.classList.remove('processing');
+function addFiles(files) {
+    if (uploading || needsDraftRestore) return;
+    const accepted = Array.from(files).filter(file => /\.(pdf|png|jpe?g|webp)$/i.test(file.name));
+    if (!accepted.length) {
+        setNote(uploadStatus, '请选择 PDF、PNG、JPG 或 WEBP 文件。', true);
         return;
     }
+    uploadId ||= newId();
+    const sources = accepted.map(file => ({ id: newId(), name: file.name, file, status: 'pending' }));
+    selectedFiles.push(...sources);
+    saveDraft();
+    uploadSelected(sources);
+}
 
-    isProcessing = true;
-    const item = processQueue[itemIndex];
-    item.status = 'processing';
-    
-    // Add processing state to queue section
-    queueSection.classList.add('processing');
-    
-    // Update UI with animations
-    const el = document.getElementById(`queue-${item.id}`);
-    if (el) {
-        el.classList.add('processing');
-        el.querySelector('.file-status').textContent = '处理中...';
-        el.querySelector('.file-status').style.color = 'var(--accent-color)';
-        
-        const progressBar = el.querySelector('.progress-bar');
-        progressBar.classList.add('loading');
-    }
+function uploadSource(id, source) {
+    return new Promise((resolve, reject) => {
+        const request = new XMLHttpRequest();
+        const form = new FormData();
+        form.append('file', source.file, source.name);
+        request.open('PUT', apiPath(id, '/sources/' + source.id));
+        request.responseType = 'json';
+        request.timeout = 30 * 60 * 1000;
+        request.upload.onprogress = (event) => {
+            if (event.lengthComputable) {
+                setNote(uploadStatus, '上传 ' + source.name + ' · ' + Math.round(event.loaded / event.total * 100) + '%');
+            }
+        };
+        request.upload.onload = () => setNote(uploadStatus, '文件上传完成，正在读取页数...');
+        request.onload = () => {
+            if (request.status >= 200 && request.status < 300 && request.response) {
+                resolve(request.response);
+            } else {
+                reject(new Error(request.response?.detail || '上传文件失败，HTTP ' + request.status));
+            }
+        };
+        request.onerror = () => reject(new Error('文件上传连接中断，请重试上传。'));
+        request.ontimeout = () => reject(new Error('文件上传或页数读取超时，请重试上传。'));
+        request.send(form);
+    });
+}
 
+function readySource(metadata, range) {
+    const count = metadata.page_count;
+    const start = clampPage(Number.isFinite(range?.start) ? range.start : 1, count);
+    const end = clampPage(Number.isFinite(range?.end) ? range.end : count, count);
+    return { ...metadata, status: 'ready', start: Math.min(start, end), end: Math.max(start, end) };
+}
+
+async function uploadSelected(sources) {
+    if (uploading || !uploadId) return;
+    uploading = true;
     try {
-        const markdown = await callVLLM(item.dataUrl);
-        
-        // Success
-        item.status = 'completed';
-        item.markdown = markdown;
-        
-        if (el) {
-            el.classList.remove('processing');
-            el.classList.add('completed');
-            el.querySelector('.file-status').textContent = '完成';
-            el.querySelector('.file-status').style.color = 'var(--success-color)';
-            
-            const progressBar = el.querySelector('.progress-bar');
-            progressBar.classList.remove('loading');
-            progressBar.style.width = '100%';
-            progressBar.style.background = 'var(--success-color)';
+        for (const source of sources) {
+            source.status = 'uploading';
+            updateSelection();
+            try {
+                const metadata = await uploadSource(uploadId, source);
+                Object.assign(source, readySource(metadata), { file: null, error: null });
+            } catch (error) {
+                source.status = 'error';
+                source.error = error.message;
+            }
+            saveDraft();
         }
+        const errors = selectedFiles.some(source => source.status === 'error');
+        setNote(uploadStatus, errors ? '有文件上传失败，请重试或移除该文件。' : '文件已上传，请选择解析页码范围。', errors);
+    } finally {
+        uploading = false;
+        updateSelection();
+    }
+}
 
-        processedResults.push(item);
-        renderResult(item);
-        
-        // Play a subtle success animation
-        if (el) {
-            setTimeout(() => {
-                el.style.transition = 'all 0.3s ease';
-                el.style.transform = 'scale(0.98)';
-                setTimeout(() => {
-                    el.style.transform = 'scale(1)';
-                }, 150);
-            }, 100);
+function showSubmittedJob(job, message) {
+    selectedFiles = [];
+    uploadId = null;
+    needsDraftRestore = false;
+    saveDraft();
+    rememberJob(job.id, job.name);
+    selectJob(job.id);
+    setNote(uploadStatus, message);
+}
+
+async function restoreDraft() {
+    uploading = true;
+    updateSelection();
+    setNote(uploadStatus, '正在恢复已上传文件...');
+    try {
+        const data = await requestJson(apiPath(uploadId, '/sources'));
+        if (!data.job.draft) {
+            showSubmittedJob(data.job, '任务已创建，正在恢复进度');
+            return;
         }
-
+        const ranges = new Map((Array.isArray(draft?.ranges) ? draft.ranges : [])
+            .filter(range => range && /^[a-f0-9]{32}$/.test(range.id)).map(range => [range.id, range]));
+        selectedFiles = data.sources.map(source => readySource(source, ranges.get(source.id)));
+        needsDraftRestore = false;
+        saveDraft();
+        setNote(uploadStatus, '已恢复上传文件和选页范围。');
     } catch (error) {
-        console.error(error);
-        item.status = 'error';
-        if (el) {
-            el.classList.remove('processing');
-            el.classList.add('error');
-            el.querySelector('.file-status').textContent = '失败';
-            el.querySelector('.file-status').style.color = 'var(--error-color)';
-            
-            const progressBar = el.querySelector('.progress-bar');
-            progressBar.classList.remove('loading');
-            progressBar.style.backgroundColor = 'var(--error-color)';
-            progressBar.style.width = '100%';
+        if (error.status === 404) {
+            uploadId = null;
+            needsDraftRestore = false;
+            saveDraft();
+            setNote(uploadStatus, '上次上传未完成，请重新选择文件。', true);
+        } else {
+            setNote(uploadStatus, '恢复上传文件失败，稍后自动重连。', true);
         }
     } finally {
-        isProcessing = false;
-        updateQueueProgress();
-        // Slight delay - Check if we should continue
-        setTimeout(processNextInQueue, 500);
+        uploading = false;
+        updateSelection();
     }
 }
 
-async function callVLLM(base64Image) {
-    // Use our backend proxy which talks to the Official Pipeline Service (Docker Compose 8080)
-    // Read user's configuration choices (matching app.py line 370-376)
+async function removeSelected(sourceId = null) {
+    if (uploading || !uploadId) return;
+    uploading = true;
+    updateSelection();
+    try {
+        const query = sourceId ? '?source_id=' + sourceId : '';
+        await requestJson(apiPath(uploadId, '/sources' + query), { method: 'DELETE' });
+        selectedFiles = sourceId ? selectedFiles.filter(source => source.id !== sourceId) : [];
+        if (!selectedFiles.length) uploadId = null;
+        saveDraft();
+        setNote(uploadStatus, '');
+    } catch (error) {
+        setNote(uploadStatus, error.message, true);
+    } finally {
+        uploading = false;
+        updateSelection();
+    }
+}
+
+function pageRange(source) {
+    if (!source.is_pdf) return null;
+    if (source.start === 1 && source.end === source.page_count) return 'all';
+    return source.start === source.end ? String(source.start) : source.start + '-' + source.end;
+}
+
+async function startProcessing() {
+    if (startBtn.disabled || !uploadId) return;
+    const id = uploadId;
     const payload = {
-        image: base64Image,
-        useLayoutDetection: true,  // Always use layout detection for document parsing
-        useChartRecognition: chartRecognitionSwitch.checked,
-        useDocUnwarping: docUnwarpingSwitch.checked,
-        useDocOrientationClassify: docOrientationSwitch.checked
+        sources: selectedFiles.map(source => ({ source_id: source.id, page_range: pageRange(source) })),
+        useChartRecognition: element('chart-recognition-switch').checked,
+        useDocUnwarping: element('doc-unwarping-switch').checked,
+        useDocOrientationClassify: element('doc-orientation-switch').checked,
     };
-
-    const response = await fetch(`${API_BASE}/ocr`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload)
-    });
-
-    if (!response.ok) {
-        const err = await response.text();
-        throw new Error(`API Error: ${err}`);
-    }
-
-    const data = await response.json();
-    return data.markdown;
-}
-
-function renderResult(item) {
-    // Remove empty state if it exists
-    const emptyState = resultsContainer.querySelector('.empty-state');
-    if (emptyState) {
-        emptyState.remove();
-    }
-    
-    const clone = resultCardTemplate.content.cloneNode(true);
-    const card = clone.querySelector('.result-card');
-    
-    card.querySelector('.page-number').textContent = item.name;
-    card.querySelector('.image-preview img').src = item.dataUrl;
-    
-    // Render markdown using marked.js
-    const mdHtml = marked.parse(item.markdown || '(无内容)');
-    card.querySelector('.markdown-preview').innerHTML = mdHtml;
-    
-    // Setup copy button
-    const copyBtn = card.querySelector('.copy-btn');
-    copyBtn.addEventListener('click', () => {
-        navigator.clipboard.writeText(item.markdown).then(() => {
-            copyBtn.innerHTML = '<svg viewBox="0 0 24 24" width="16" height="16" stroke="currentColor" fill="none" stroke-width="2"><polyline points="20 6 9 17 4 12"></polyline></svg>';
-            setTimeout(() => {
-                copyBtn.innerHTML = '<svg viewBox="0 0 24 24" width="16" height="16" stroke="currentColor" fill="none" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>';
-            }, 2000);
+    uploading = true;
+    updateSelection();
+    setNote(uploadStatus, '正在创建指定页码的解析任务...');
+    try {
+        const job = await requestJson(apiPath(id, '/start'), {
+            method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
         });
-    });
-    
-    resultsContainer.appendChild(card);
-    updateQueueProgress();
+        showSubmittedJob(job, '已创建 ' + job.total + ' 个页面任务');
+    } catch (error) {
+        setNote(uploadStatus, error.message, true);
+        // The server can have committed the page tasks even when the response was lost.
+        try {
+            const job = await requestJson(apiPath(id));
+            if (!job.draft) showSubmittedJob(job, '任务已创建，正在恢复进度');
+        } catch {
+            // Keep the same draft ID for a manual retry.
+        }
+    } finally {
+        uploading = false;
+        updateSelection();
+    }
 }
 
-function clearQueue() {
-    processQueue = [];
-    processedResults = [];
-    queueList.innerHTML = '';
-    resultsContainer.innerHTML = `
-        <div class="empty-state">
-            <svg viewBox="0 0 24 24" width="48" height="48" stroke="currentColor" stroke-width="1.5" fill="none">
-                <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path>
-                <polyline points="14 2 14 8 20 8"></polyline>
-                <line x1="16" y1="13" x2="8" y2="13"></line>
-                <line x1="16" y1="17" x2="8" y2="17"></line>
-                <polyline points="10 9 9 9 8 9"></polyline>
-            </svg>
-            <p>上传文件后，解析结果将在此显示</p>
-        </div>
-    `;
-    queueSection.classList.add('hidden');
-    updateQueueProgress();
+function selectJob(id) {
+    selectedId = id;
+    currentJob = null;
+    queueOffset = 0;
+    resultOffset = 0;
+    resultGroupKey = '';
+    resultGroupComplete = false;
+    resultCards.clear();
+    queueFilter.value = 'unfinished';
+    queueList.replaceChildren();
+    resultsContainer.innerHTML = emptyResults;
+    resultsContainer.scrollTop = 0;
+    element('download-all-btn').disabled = true;
+    element('result-pagination').classList.add('hidden');
+    element('retry-all-btn').classList.add('hidden');
+    element('resume-btn').classList.add('hidden');
+    jobSelect.value = id;
+    setNote(element('job-status'), '正在读取任务状态...');
+    refresh();
 }
 
-async function downloadAllMarkdown() {
-    if (processedResults.length === 0) {
-        alert('没有可下载的结果');
+function duration(seconds) {
+    const total = Math.max(0, Math.round(seconds || 0));
+    const hours = Math.floor(total / 3600);
+    const minutes = Math.floor(total % 3600 / 60);
+    const rest = total % 60;
+    return (hours ? hours + ' 小时 ' : '') + (minutes ? minutes + ' 分 ' : '') + rest + ' 秒';
+}
+
+function updateConcurrencyControls() {
+    const value = Number(concurrencyInput.value);
+    const valid = concurrencyState && Number.isInteger(value) && value >= 1 && value <= concurrencyState.max_concurrency;
+    concurrencyInput.disabled = !concurrencyState || concurrencySaving;
+    concurrencyApply.disabled = !valid || !concurrencyDirty || concurrencySaving;
+}
+
+function showConcurrencyError(message) {
+    const note = element('concurrency-error');
+    note.textContent = message;
+    note.classList.toggle('hidden', !message);
+}
+
+function renderConcurrency(config) {
+    if (concurrencySaving) return;
+    concurrencyState = config;
+    concurrencyInput.max = config.max_concurrency;
+    if (!concurrencyDirty || Number(concurrencyInput.value) === config.concurrency) {
+        if (concurrencyDirty) showConcurrencyError('');
+        concurrencyInput.value = config.concurrency;
+        concurrencyDirty = false;
+    }
+    const draining = config.active_concurrency > config.concurrency;
+    const message = '目标 ' + config.concurrency + ' · 当前处理中 ' + config.active_concurrency
+        + (draining ? '（正在降低并发，等待在途页面完成）' : '');
+    setNote(element('concurrency-status'), message, draining);
+    updateConcurrencyControls();
+}
+
+function editConcurrency() {
+    if (!concurrencyState) return;
+    const value = Number(concurrencyInput.value);
+    concurrencyDirty = value !== concurrencyState.concurrency;
+    const valid = Number.isInteger(value) && value >= 1 && value <= concurrencyState.max_concurrency;
+    showConcurrencyError(valid ? '' : '请输入 1 至 ' + concurrencyState.max_concurrency + ' 之间的整数。');
+    updateConcurrencyControls();
+}
+
+async function applyConcurrency() {
+    if (concurrencyApply.disabled) return;
+    const value = Number(concurrencyInput.value);
+    concurrencySaving = true;
+    updateConcurrencyControls();
+    showConcurrencyError('');
+    try {
+        const config = await requestJson(API_BASE + '/settings/concurrency', {
+            method: 'PUT', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ concurrency: value }),
+        });
+        concurrencyDirty = false;
+        concurrencySaving = false;
+        renderConcurrency(config);
+        refresh();
+    } catch (error) {
+        showConcurrencyError(error.message);
+    } finally {
+        concurrencySaving = false;
+        updateConcurrencyControls();
+    }
+}
+
+function renderSummary(job) {
+    const count = job.counts;
+    const percent = job.total ? Math.round((count.succeeded + count.failed) / job.total * 100) : 0;
+    element('progress-text').textContent = '成功 ' + count.succeeded + ' / 失败 ' + count.failed + ' / 剩余 ' + job.remaining + ' / 共 ' + job.total;
+    element('job-progress').setAttribute('aria-valuenow', percent);
+    element('job-progress-bar').style.width = percent + '%';
+    queueSection.classList.toggle('processing', job.remaining > 0 && !job.paused_reason);
+    const message = job.paused_reason
+        ? '解析已暂停（OCR 服务连续异常）：' + job.paused_reason
+        : job.remaining
+            ? '待处理 ' + count.pending + ' · 处理中 ' + count.running + ' · 等待重试 ' + count.retry_wait
+            : count.failed ? '任务结束，仍有 ' + count.failed + ' 页失败' : '全部页面解析完成';
+    setNote(element('job-status'), message, Boolean(job.paused_reason) || count.failed > 0);
+    renderConcurrency(job);
+    let timing = '并发数 ' + job.concurrency + ' · 全局处理中 ' + job.active_concurrency;
+    if (job.average_seconds !== null) timing += ' · 平均每页 ' + duration(job.average_seconds);
+    if (job.remaining && job.estimated_seconds !== null) timing += ' · 预计剩余 ' + duration(job.estimated_seconds);
+    element('job-timing').textContent = timing;
+    element('retry-all-btn').classList.toggle('hidden', count.failed === 0);
+    element('resume-btn').classList.toggle('hidden', !job.paused_reason);
+    element('download-all-btn').disabled = count.succeeded === 0;
+}
+
+function pageTitle(page) {
+    return page.source_page === null ? page.source_name : page.source_name + ' (第 ' + page.source_page + ' 页)';
+}
+
+function pageStatus(page, job) {
+    if (page.state === 'running') {
+        return '正在处理 · ' + duration(job.server_time - page.started_at) + ' · 第 ' + page.attempts + ' 次';
+    }
+    if (page.state === 'retry_wait') {
+        return '等待重试 · ' + page.attempts + '/' + job.max_attempts + ' 次';
+    }
+    if (page.state === 'succeeded') return '完成 · ' + duration(page.duration);
+    if (page.state === 'failed') return '失败 · ' + page.attempts + ' 次';
+    return '待处理';
+}
+
+function pagination(prefix, offset, limit, total) {
+    element(prefix + '-prev').disabled = offset === 0;
+    element(prefix + '-next').disabled = offset + limit >= total;
+    element(prefix + '-page-label').textContent = total
+        ? (offset + 1) + '–' + Math.min(offset + limit, total) + ' / ' + total
+        : '0 / 0';
+}
+
+function renderQueue(job, data) {
+    const fragment = document.createDocumentFragment();
+    for (const page of data.pages) {
+        const clone = element('queue-item-template').content.cloneNode(true);
+        const card = clone.querySelector('.queue-item');
+        const title = clone.querySelector('.file-name');
+        title.textContent = pageTitle(page);
+        title.title = title.textContent;
+        clone.querySelector('.queue-document-icon').textContent = page.source_page === null ? 'IMG' : 'PDF';
+        clone.querySelector('.file-status').textContent = pageStatus(page, job);
+        if (page.state === 'running') card.classList.add('processing');
+        if (page.state === 'succeeded') card.classList.add('completed');
+        if (page.state === 'failed') card.classList.add('error');
+        const errorNote = clone.querySelector('.page-error');
+        if (page.error && ['failed', 'retry_wait'].includes(page.state)) {
+            errorNote.textContent = page.error;
+            errorNote.classList.remove('hidden');
+        }
+        const retry = clone.querySelector('.retry-page-btn');
+        if (page.state === 'failed') {
+            retry.classList.remove('hidden');
+            retry.addEventListener('click', () => retryPages(page.number));
+        }
+        fragment.append(clone);
+    }
+    if (!data.pages.length) {
+        const note = document.createElement('p');
+        note.className = 'task-note';
+        note.textContent = '当前筛选没有页面';
+        fragment.append(note);
+    }
+    queueList.replaceChildren(fragment);
+    pagination('queue', queueOffset, QUEUE_LIMIT, data.total);
+}
+
+function renderMarkdown(target, markdown) {
+    if (!window.marked) {
+        target.textContent = markdown;
+        target.style.whiteSpace = 'pre-wrap';
         return;
     }
-    
-    const totalPages = processedResults.length;
-    let combinedMarkdown = '';
-    let imageUrls = new Set();
-    
-    // Add summary header
-    combinedMarkdown += `# OCR 识别结果\n\n`;
-    combinedMarkdown += `- 总页数/文件数：${totalPages}\n`;
-    combinedMarkdown += `- 生成时间：${new Date().toLocaleString('zh-CN')}\n\n`;
-    combinedMarkdown += `---\n\n`;
-    
-    processedResults.forEach((item, idx) => {
-        combinedMarkdown += `<!-- 页面 ${idx + 1}/${totalPages}: ${item.name} -->\n\n`;
-        
-        // Extract image URLs and convert to relative paths
-        let markdown = item.markdown;
-        
-        // Find all /static/ocr_images/ URLs
-        const imgRegex = /\/static\/ocr_images\/([^\s"')]+)/g;
-        let match;
-        while ((match = imgRegex.exec(markdown)) !== null) {
-            imageUrls.add(match[1]); // Store filename (using Set to avoid duplicates)
-        }
-        
-        // Replace absolute paths with relative paths
-        markdown = markdown.replace(/\/static\/ocr_images\//g, 'ocr_images/');
-        
-        combinedMarkdown += markdown + '\n\n';
-        
-        // Add separator between pages (except last page)
-        if (idx < totalPages - 1) {
-            combinedMarkdown += '---\n\n';
-        }
-    });
-    
-    // If there are images, create a ZIP package
-    if (imageUrls.size > 0) {
-        console.log(`准备打包：${totalPages} 个页面，${imageUrls.size} 张图片`);
-        
-        downloadAllBtn.textContent = '准备打包...';
-        downloadAllBtn.disabled = true;
-        
-        try {
-            const zip = new JSZip();
-            
-            // Add markdown file with summary
-            const mdHeader = `<!-- 此文档包含 ${totalPages} 个页面和 ${imageUrls.size} 张图片 -->\n\n`;
-            zip.file('README.md', mdHeader + combinedMarkdown);
-            
-            // Create images folder and add all images
-            const imgFolder = zip.folder('ocr_images');
-            let downloadedCount = 0;
-            let failedCount = 0;
-            
-            for (const filename of imageUrls) {
-                try {
-                    downloadAllBtn.textContent = `下载图片 ${downloadedCount + 1}/${imageUrls.size}`;
-                    
-                    const response = await fetch(`/static/ocr_images/${filename}`);
-                    if (!response.ok) {
-                        throw new Error(`HTTP ${response.status}`);
-                    }
-                    const blob = await response.blob();
-                    imgFolder.file(filename, blob);
-                    downloadedCount++;
-                } catch (error) {
-                    console.error(`下载失败 ${filename}:`, error);
-                    failedCount++;
-                }
+    const template = document.createElement('template');
+    template.innerHTML = marked.parse(markdown);
+    template.content.querySelectorAll('script,style,iframe,object,embed,link,meta,base,form,svg,math').forEach(node => node.remove());
+    for (const node of template.content.querySelectorAll('*')) {
+        for (const attribute of [...node.attributes]) {
+            if (attribute.name.toLowerCase().startsWith('on') ||
+                (['src', 'href', 'xlink:href', 'action', 'formaction'].includes(attribute.name.toLowerCase()) &&
+                    /^(?:javascript|vbscript):/i.test(attribute.value.replace(/[\u0000-\u0020]/g, '')))) {
+                node.removeAttribute(attribute.name);
             }
-            
-            console.log(`图片下载完成：成功 ${downloadedCount}/${imageUrls.size}，失败 ${failedCount}`);
-            
-            // Generate and download zip
-            downloadAllBtn.textContent = '生成压缩包...';
-            const content = await zip.generateAsync({ 
-                type: 'blob',
-                compression: 'DEFLATE',
-                compressionOptions: { level: 6 }
-            });
-            
-            const url = URL.createObjectURL(content);
-            const a = document.createElement('a');
-            a.href = url;
-            a.download = `ocr_results_${totalPages}pages_${imageUrls.size}imgs_${new Date().getTime()}.zip`;
-            a.click();
-            URL.revokeObjectURL(url);
-            
-            console.log(`ZIP 文件已生成并下载`);
-            
-            // Reset button
-            downloadAllBtn.innerHTML = `<svg viewBox="0 0 24 24" width="16" height="16" stroke="currentColor" stroke-width="2" fill="none">
-                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
-                <polyline points="7 10 12 15 17 10"></polyline>
-                <line x1="12" y1="15" x2="12" y2="3"></line>
-            </svg>
-            下载`;
-            downloadAllBtn.disabled = false;
-            
-            // Show success message
-            if (failedCount > 0) {
-                alert(`下载完成！\n\n已打包：${totalPages} 页，${downloadedCount} 张图片\n失败：${failedCount} 张图片`);
-            }
-            
-        } catch (error) {
-            console.error('打包错误:', error);
-            alert('打包失败：' + error.message);
-            downloadAllBtn.innerHTML = `<svg viewBox="0 0 24 24" width="16" height="16" stroke="currentColor" stroke-width="2" fill="none">
-                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
-                <polyline points="7 10 12 15 17 10"></polyline>
-                <line x1="12" y1="15" x2="12" y2="3"></line>
-            </svg>
-            下载`;
-            downloadAllBtn.disabled = false;
         }
-    } else {
-        // No images, just download markdown
-        console.log(`下载纯文本 Markdown：${totalPages} 个页面，无图片`);
-        const blob = new Blob([combinedMarkdown], { type: 'text/markdown' });
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = `ocr_results_${totalPages}pages_${new Date().getTime()}.md`;
-        a.click();
-        URL.revokeObjectURL(url);
+    }
+    target.replaceChildren(template.content);
+}
+
+async function copyMarkdown(text, button) {
+    try {
+        if (navigator.clipboard?.writeText) {
+            await navigator.clipboard.writeText(text);
+        } else {
+            const input = document.createElement('textarea');
+            input.value = text;
+            input.style.position = 'fixed';
+            input.style.opacity = '0';
+            document.body.append(input);
+            try {
+                input.select();
+                if (!document.execCommand('copy')) throw new Error('复制失败');
+            } finally {
+                input.remove();
+            }
+        }
+        button.title = '已复制';
+    } catch {
+        button.title = '复制失败，请手动选择文本';
     }
 }
+
+function updateResultPlaceholder(card, page, job) {
+    card.querySelector('.result-page-status').textContent = pageStatus(page, job);
+    const error = card.querySelector('.result-page-error');
+    error.textContent = page.error || '';
+    error.classList.toggle('hidden', !page.error || !['failed', 'retry_wait'].includes(page.state));
+}
+
+function createResultCard(page, job) {
+    const clone = element('result-card-template').content.cloneNode(true);
+    const card = clone.querySelector('.result-card');
+    card.dataset.pageNumber = page.number;
+    clone.querySelector('.page-number').textContent = pageTitle(page);
+    const copy = clone.querySelector('.copy-btn');
+    if (page.state === 'succeeded') {
+        clone.querySelector('.image-preview img').src = page.preview_url;
+        const markdown = page.markdown || '(无内容)';
+        renderMarkdown(clone.querySelector('.markdown-preview'), markdown);
+        copy.addEventListener('click', () => copyMarkdown(markdown, copy));
+    } else {
+        card.classList.add('result-placeholder');
+        copy.classList.add('hidden');
+        const status = document.createElement('p');
+        status.className = 'result-page-status';
+        const error = document.createElement('p');
+        error.className = 'result-page-error hidden';
+        card.querySelector('.card-body').replaceChildren(status, error);
+        updateResultPlaceholder(card, page, job);
+    }
+    return card;
+}
+
+function renderResults(data, job, groupKey) {
+    const groupChanged = resultGroupKey !== groupKey;
+    const top = resultsContainer.getBoundingClientRect().top;
+    const anchor = groupChanged ? null : Array.from(resultCards.entries())
+        .find(([, entry]) => entry.node.getBoundingClientRect().bottom > top);
+    const anchorTop = anchor ? anchor[1].node.getBoundingClientRect().top : 0;
+
+    if (groupChanged) {
+        resultCards.clear();
+        resultsContainer.replaceChildren();
+        resultGroupKey = groupKey;
+    }
+    if (!data.pages.length) {
+        resultsContainer.innerHTML = emptyResults;
+        resultCards.clear();
+        resultGroupComplete = false;
+        return;
+    }
+    if (!resultCards.size) resultsContainer.replaceChildren();
+
+    for (const page of data.pages) {
+        const previous = resultCards.get(page.number);
+        if (previous && previous.state === page.state && previous.finishedAt === page.finished_at) {
+            if (page.state !== 'succeeded') updateResultPlaceholder(previous.node, page, job);
+            continue;
+        }
+        const card = createResultCard(page, job);
+        if (previous) previous.node.replaceWith(card);
+        else resultsContainer.append(card);
+        resultCards.set(page.number, { node: card, state: page.state, finishedAt: page.finished_at });
+    }
+    resultGroupComplete = data.pages.every(page => page.state === 'succeeded');
+    if (groupChanged) resultsContainer.scrollTop = 0;
+    else if (anchor) {
+        const current = resultCards.get(anchor[0]);
+        if (current) resultsContainer.scrollTop += current.node.getBoundingClientRect().top - anchorTop;
+    }
+}
+
+function renderResultPagination(job) {
+    element('result-pagination').classList.toggle('hidden', job.total === 0);
+    pagination('result', resultOffset, RESULT_LIMIT, job.total);
+    if (job.total) element('result-page-label').textContent = '任务页 ' + element('result-page-label').textContent;
+    const latestOffset = job.latest_succeeded_number ? Math.floor((job.latest_succeeded_number - 1) / RESULT_LIMIT) * RESULT_LIMIT : 0;
+    element('result-latest').disabled = !job.latest_succeeded_number || latestOffset === resultOffset;
+}
+
+async function fetchResultGroup(id, groupKey, offset) {
+    if (resultGroupKey === groupKey && resultGroupComplete) return null;
+    const url = apiPath(id, '/pages?status=all&offset=' + offset + '&limit=' + RESULT_LIMIT);
+    if (resultGroupKey !== groupKey) return requestJson(url + '&include_markdown=true');
+    // Poll only page metadata until an additional page in this group has completed.
+    const data = await requestJson(url);
+    const needsMarkdown = data.pages.some(page => {
+        const previous = resultCards.get(page.number);
+        return page.state === 'succeeded' && (!previous || previous.state !== 'succeeded' || previous.finishedAt !== page.finished_at);
+    });
+    return needsMarkdown ? requestJson(url + '&include_markdown=true') : data;
+}
+
+function clampOffset(offset, limit, total) {
+    return Math.max(0, Math.min(offset, Math.max(0, Math.floor((total - 1) / limit) * limit)));
+}
+
+function goToResultGroup(offset) {
+    if (!currentJob) return;
+    const next = clampOffset(offset, RESULT_LIMIT, currentJob.total);
+    if (next === resultOffset) return;
+    resultOffset = next;
+    refresh();
+}
+
+async function refresh() {
+    const id = selectedId;
+    const version = ++revision;
+    if (!id) {
+        try {
+            const config = await requestJson(API_BASE + '/settings/concurrency');
+            if (version === revision) {
+                connectionStatus(true, '任务服务已连接');
+                renderConcurrency(config);
+            }
+        } catch {
+            if (version === revision) connectionStatus(false, '任务服务连接失败');
+        }
+        return;
+    }
+    try {
+        const job = await requestJson(apiPath(id));
+        if (version !== revision || id !== selectedId) return;
+        currentJob = job;
+        connectionStatus(true, '任务服务已连接');
+        renderSummary(job);
+        const filter = queueFilter.value;
+        const queueTotal = filter === 'unfinished' ? job.remaining : filter === 'failed' ? job.counts.failed : job.total;
+        queueOffset = clampOffset(queueOffset, QUEUE_LIMIT, queueTotal);
+        resultOffset = clampOffset(resultOffset, RESULT_LIMIT, job.total);
+        const key = id + ':' + resultOffset;
+        const queueUrl = apiPath(id, '/pages?status=' + filter + '&offset=' + queueOffset + '&limit=' + QUEUE_LIMIT);
+        const [queueData, resultData] = await Promise.all([
+            requestJson(queueUrl),
+            fetchResultGroup(id, key, resultOffset),
+        ]);
+        if (version !== revision || id !== selectedId) return;
+        renderQueue(job, queueData);
+        if (resultData) {
+            renderResults(resultData, job, key);
+        }
+        renderResultPagination(job);
+    } catch (error) {
+        if (version !== revision || id !== selectedId) return;
+        if (error.status === 404) {
+            connectionStatus(true, '任务服务已连接');
+            setNote(element('job-status'), '任务尚未创建或记录不存在。若上传中断，请重新选择原文件。', true);
+        } else {
+            connectionStatus(false, '连接中断，自动重连中');
+            setNote(element('job-status'), error.message + '，已提交任务由后端继续处理。', true);
+        }
+    }
+}
+
+async function retryPages(number) {
+    if (!selectedId) return;
+    const id = selectedId;
+    try {
+        await requestJson(apiPath(id, '/retry' + (number ? '?number=' + number : '')), { method: 'POST' });
+        if (id !== selectedId) return;
+        queueFilter.value = 'unfinished';
+        queueOffset = 0;
+        refresh();
+    } catch (error) {
+        setNote(element('job-status'), error.message, true);
+    }
+}
+
+async function resumeJob() {
+    if (!selectedId) return;
+    const id = selectedId;
+    try {
+        await requestJson(apiPath(id, '/resume'), { method: 'POST' });
+        if (id === selectedId) refresh();
+    } catch (error) {
+        setNote(element('job-status'), error.message, true);
+    }
+}
+
+function downloadResults() {
+    if (!currentJob?.counts.succeeded || !selectedId) return;
+    const link = document.createElement('a');
+    link.href = apiPath(selectedId, '/download');
+    link.download = '';
+    document.body.append(link);
+    link.click();
+    link.remove();
+}
+
+function setupEvents() {
+    const dropZone = element('drop-zone');
+    dropZone.addEventListener('dragover', event => {
+        event.preventDefault();
+        dropZone.classList.add('drag-over');
+    });
+    dropZone.addEventListener('dragleave', () => dropZone.classList.remove('drag-over'));
+    dropZone.addEventListener('drop', event => {
+        event.preventDefault();
+        dropZone.classList.remove('drag-over');
+        addFiles(event.dataTransfer.files);
+    });
+    element('browse-btn').addEventListener('click', () => fileInput.click());
+    fileInput.addEventListener('change', () => {
+        addFiles(fileInput.files);
+        fileInput.value = '';
+    });
+    element('clear-selection-btn').addEventListener('click', () => removeSelected());
+    startBtn.addEventListener('click', startProcessing);
+    concurrencyInput.addEventListener('input', editConcurrency);
+    concurrencyInput.addEventListener('keydown', event => {
+        if (event.key === 'Enter') applyConcurrency();
+    });
+    concurrencyApply.addEventListener('click', applyConcurrency);
+    jobSelect.addEventListener('change', () => selectJob(jobSelect.value));
+    queueFilter.addEventListener('change', () => {
+        queueOffset = 0;
+        refresh();
+    });
+    element('queue-prev').addEventListener('click', () => { queueOffset -= QUEUE_LIMIT; refresh(); });
+    element('queue-next').addEventListener('click', () => { queueOffset += QUEUE_LIMIT; refresh(); });
+    element('result-prev').addEventListener('click', () => goToResultGroup(resultOffset - RESULT_LIMIT));
+    element('result-next').addEventListener('click', () => goToResultGroup(resultOffset + RESULT_LIMIT));
+    element('result-latest').addEventListener('click', () => {
+        if (currentJob?.latest_succeeded_number) goToResultGroup(Math.floor((currentJob.latest_succeeded_number - 1) / RESULT_LIMIT) * RESULT_LIMIT);
+    });
+    element('retry-all-btn').addEventListener('click', () => retryPages());
+    element('resume-btn').addEventListener('click', resumeJob);
+    element('download-all-btn').addEventListener('click', downloadResults);
+}
+
+async function poll() {
+    if (needsDraftRestore && !uploading) await restoreDraft();
+    await refresh();
+    setTimeout(poll, 2000);
+}
+
+document.addEventListener('DOMContentLoaded', () => {
+    renderHistory();
+    updateSelection();
+    setupEvents();
+    poll();
+});
 

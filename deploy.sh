@@ -15,12 +15,12 @@ fi
 # 停止旧容器（如果存在）
 if [ "$(docker ps -q -f name=pandocr-web)" ]; then
     echo "🛑 停止旧容器..."
-    docker compose down
+    docker compose -f docker-compose.yml down
 fi
 
 # 启动所有服务
 echo "▶️  启动服务..."
-docker compose --env-file env.txt up -d
+docker compose -f docker-compose.yml --env-file env.txt up -d
 
 # 等待服务启动
 echo "⏳ 等待服务启动..."
@@ -29,7 +29,7 @@ sleep 5
 # 检查服务状态
 echo ""
 echo "📊 服务状态:"
-docker compose ps
+docker compose -f docker-compose.yml ps
 
 # 健康检查
 echo ""
@@ -57,8 +57,8 @@ echo "  前端界面: http://localhost:8000"
 echo "  API 文档: http://localhost:8080"
 echo ""
 echo "📋 常用命令:"
-echo "  查看日志: docker compose logs -f"
-echo "  查看前端日志: docker compose logs -f pandocr-web"
-echo "  重启服务: docker compose restart"
-echo "  停止服务: docker compose down"
+echo "  查看日志: docker compose -f docker-compose.yml logs -f"
+echo "  查看前端日志: docker compose -f docker-compose.yml logs -f pandocr-web"
+echo "  重启服务: docker compose -f docker-compose.yml restart"
+echo "  停止服务: docker compose -f docker-compose.yml down"
 

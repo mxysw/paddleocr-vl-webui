@@ -42,6 +42,9 @@ Thumbs.db
 PaddleOCR-VL_Online_Demo/
 ocr_results_*.md
 ocr_results_*.zip
+ocr_data/
+releases/
+tmp/
 *.log
 
 # Keep only the .gitkeep in ocr_images
