@@ -17,8 +17,8 @@ help:
 # 构建镜像
 build:
 	@echo "🔨 构建 Docker 镜像..."
-	docker compose --env-file env.txt pull
-	docker compose --env-file env.txt build pandocr-web
+	docker compose -f docker-compose.yml --env-file env.txt pull paddleocr-vl-api paddleocr-vlm-server
+	docker compose -f docker-compose.yml --env-file env.txt build pandocr-web
 
 # 部署（构建 + 启动）
 deploy: build up
@@ -28,7 +28,7 @@ deploy: build up
 # 启动服务
 up:
 	@echo "▶️  启动服务..."
-	docker compose --env-file env.txt up -d
+	docker compose -f docker-compose.yml --env-file env.txt up -d
 	@echo "⏳ 等待服务就绪..."
 	@sleep 5
 	@make test
@@ -36,24 +36,24 @@ up:
 # 停止服务
 down:
 	@echo "🛑 停止服务..."
-	docker compose down
+	docker compose -f docker-compose.yml down
 
 # 重启服务
 restart:
 	@echo "🔄 重启服务..."
-	docker compose restart
+	docker compose -f docker-compose.yml restart
 
 # 查看日志
 logs:
-	docker compose logs -f
+	docker compose -f docker-compose.yml logs -f
 
 # 只查看前端日志
 logs-web:
-	docker compose logs -f pandocr-web
+	docker compose -f docker-compose.yml logs -f pandocr-web
 
 # 只查看 API 日志
 logs-api:
-	docker compose logs -f paddleocr-vl-api
+	docker compose -f docker-compose.yml logs -f paddleocr-vl-api
 
 # 测试连接
 test:
@@ -63,18 +63,18 @@ test:
 # 清理资源
 clean:
 	@echo "🧹 清理所有资源..."
-	docker compose down -v
+	docker compose -f docker-compose.yml down -v
 	docker system prune -f
 
 # 查看服务状态
 status:
-	docker compose ps
+	docker compose -f docker-compose.yml ps
 
 # 进入前端容器
 shell-web:
-	docker compose exec pandocr-web /bin/bash
+	docker compose -f docker-compose.yml exec pandocr-web /bin/bash
 
 # 进入 API 容器
 shell-api:
-	docker compose exec paddleocr-vl-api /bin/bash
+	docker compose -f docker-compose.yml exec paddleocr-vl-api /bin/bash
 

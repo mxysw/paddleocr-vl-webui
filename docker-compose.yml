@@ -67,9 +67,16 @@ services:
     restart: unless-stopped
     environment:
       - PADDLE_SERVICE_URL=http://paddleocr-vl-api:8080/layout-parsing
+      - OCR_DATA_DIR=/app/ocr_data
+      - OCR_CONCURRENCY=${OCR_CONCURRENCY:-1}
+      - OCR_MAX_CONCURRENCY=${OCR_MAX_CONCURRENCY:-16}
+      - OCR_PAGE_TIMEOUT=${OCR_PAGE_TIMEOUT:-180}
+      - OCR_MAX_ATTEMPTS=${OCR_MAX_ATTEMPTS:-2}
+      - OCR_RETRY_DELAY=${OCR_RETRY_DELAY:-10}
     volumes:
       # 持久化 OCR 提取的图片
       - ocr_images:/app/static/ocr_images
+      - ocr_data:/app/ocr_data
     healthcheck:
       test: ["CMD-SHELL", "curl -f http://localhost:8000/ || exit 1"]
       interval: 30s
@@ -85,5 +92,7 @@ networks:
 
 volumes:
   ocr_images:
+    driver: local
+  ocr_data:
     driver: local
 

@@ -11,7 +11,8 @@
 ## ✨ 特性
 
 - 🖼️ **拖放上传** - 支持 PDF、PNG、JPG、WEBP 格式
-- 📄 **PDF 多页处理** - 自动拆分 PDF 页面并逐页识别
+- 📄 **PDF 多页处理** - 后端按页渲染并识别，支持长文档和多文件任务
+- 🔄 **持久化任务队列** - 页面级超时、重试、进度、断点恢复和失败页补跑
 - 📝 **Markdown 输出** - 支持数学公式、表格、图表识别
 - 🎯 **图片提取** - 自动提取文档中的图表并打包下载
 - 📦 **一键下载** - 智能打包 Markdown + 图片为 ZIP 文件
@@ -69,6 +70,8 @@ deploy.bat
 pip install -r requirements.txt
 ```
 
+Docker 镜像内置 Markdown 预览依赖。直接运行 Python 时，可将 `marked.min.js` 放入一个本地目录，并设置 `VENDOR_DIR` 指向该目录，以启用完整的 Markdown 预览。
+
 #### 2. 启动前端服务
 
 ```bash
@@ -103,6 +106,8 @@ python server.py
 - 拖拽文件到上传区域
 - 或点击"浏览文件"选择
 - 支持一次上传多个文件
+- PDF 上传后显示真实总页数，可使用数字输入或双滑块为每份 PDF 选择连续解析范围，默认全部页。
+- 选页阶段仅保存原始文件。点击“开始解析”才创建选中页面的 OCR 任务，同一浏览器刷新后可恢复已上传文件和选页范围。
 
 ### 2️⃣ 配置选项
 - ✅ **启用图表解析** - 识别图表、表格等复杂元素
@@ -110,9 +115,13 @@ python server.py
 - ✅ **启用方向识别** - 自动检测和旋转文档方向
 
 ### 3️⃣ 开始解析
-- 点击"开始解析"按钮
+- 确认页码范围，点击“开始解析”按钮（页码从 PDF 第一页算起，包含起始页和结束页）
 - 实时查看处理队列进度
-- 结果会实时显示在右侧
+- 原文件上传后由后端继续解析，关闭或刷新网页后可通过历史任务恢复查看
+- 失败页面可重新解析；OCR 服务连续异常时任务暂停，在服务恢复后点击“恢复解析”
+- 结果按原始任务页码升序、每五页固定一组显示，可在转换结果组件内滚动，使用“最新组”定位最近完成的页面。
+- 解析选项中的全局并发数可以在任务运行期间调整，降低并发时会等待在途页面完成，设置自动保存。
+- 可在任务运行期间下载已完成的页面。
 
 ### 4️⃣ 下载结果
 - **有图片**: 自动打包为 ZIP（Markdown + 图片文件夹）
@@ -129,6 +138,29 @@ python server.py
 ```yaml
 environment:
   - PADDLE_SERVICE_URL=http://paddleocr-vl-api:8080/layout-parsing
+  - OCR_DATA_DIR=/app/ocr_data
+  - OCR_CONCURRENCY=1
+  - OCR_MAX_CONCURRENCY=16
+  - OCR_PAGE_TIMEOUT=180
+  - OCR_MAX_ATTEMPTS=2
+  - OCR_RETRY_DELAY=10
+```
+
+| 配置项 | 默认 | 说明 |
+| --- | --- | --- |
+| `OCR_DATA_DIR` | 项目目录下 `ocr_data` | SQLite、原文件、页面预览和 OCR 结果存储位置 |
+| `OCR_CONCURRENCY` | `1` | 首次启动时的全局 OCR 并发数，后续可在网页中调整并持久化 |
+| `OCR_MAX_CONCURRENCY` | `16` | 网页允许设置的最大并发数，按服务器容量调整 |
+| `OCR_PAGE_TIMEOUT` | `180` | 单次 OCR HTTP 请求的最长等待时间，单位为秒 |
+| `OCR_MAX_ATTEMPTS` | `2` | 每页最大尝试次数，包含首次解析 |
+| `OCR_RETRY_DELAY` | `10` | 自动重试等待时间，单位为秒 |
+
+Docker Compose 使用 `ocr_data` 数据卷持久化任务。单独使用运行时镜像时，应将 `OCR_DATA_DIR` 指向持久化挂载目录。WebUI 后端使用一个进程运行队列，所有任务共享网页中配置的并发数。历史任务编号保存在当前浏览器的本地存储中。
+
+已有完整 Docker Compose 服务的环境，可以单独更新 WebUI：
+
+```bash
+docker compose --env-file env.txt -f docker-compose.yml up -d --no-deps --build pandocr-web
 ```
 
 **本地开发 (server.py):**
@@ -176,19 +208,19 @@ pandocr/
 
 ```bash
 # 查看运行状态
-docker compose ps
+docker compose -f docker-compose.yml ps
 
 # 查看日志
-docker compose logs -f pandocr-web
+docker compose -f docker-compose.yml logs -f pandocr-web
 
 # 重启服务
-docker compose restart pandocr-web
+docker compose -f docker-compose.yml restart pandocr-web
 
 # 停止服务
-docker compose down
+docker compose -f docker-compose.yml down
 
 # 完全清理
-docker compose down -v
+docker compose -f docker-compose.yml down -v
 ```
 
 ### 开发调试
@@ -211,7 +243,7 @@ python server.py
 curl http://localhost:8080/health
 
 # 检查网络连接
-docker compose exec pandocr-web curl http://paddleocr-vl-api:8080/health
+docker compose -f docker-compose.yml exec pandocr-web curl http://paddleocr-vl-api:8080/health
 ```
 
 ### 2. GPU 不可用

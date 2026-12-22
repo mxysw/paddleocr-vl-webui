@@ -22,17 +22,17 @@ if not exist "env.txt" (
 )
 
 echo 📦 拉取 PaddleOCR-VL 基础镜像...
-docker compose --env-file env.txt pull
+docker compose -f docker-compose.yml --env-file env.txt pull paddleocr-vl-api paddleocr-vlm-server
 
 echo 🔨 构建前端服务镜像...
-docker compose --env-file env.txt build pandocr-web
+docker compose -f docker-compose.yml --env-file env.txt build pandocr-web
 
 echo ✅ 构建完成！
 echo.
 echo 📋 下一步操作：
-echo   启动服务: docker compose --env-file env.txt up -d
-echo   查看日志: docker compose logs -f
-echo   停止服务: docker compose down
+echo   启动服务: docker compose -f docker-compose.yml --env-file env.txt up -d
+echo   查看日志: docker compose -f docker-compose.yml logs -f
+echo   停止服务: docker compose -f docker-compose.yml down
 echo.
 pause
 

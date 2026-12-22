@@ -40,6 +40,8 @@ static/ocr_images/*
 !static/ocr_images/.gitkeep
 ocr_results_*.md
 ocr_results_*.zip
+ocr_data/
+releases/
 *.log
 
 # PaddleOCR Demo (user provided reference, keep in repo but ignore data)
